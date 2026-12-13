@@ -1,5 +1,26 @@
-import numpy as np
-from scipy.stats import norm
+"""
+Black-Scholes Greeks.
+
+Implemented with the standard library's `math` module instead of
+numpy/scipy: importing scipy.stats alone added ~1s to process start-up
+(far more on a small cloud instance), and these are scalar calculations
+where plain floats are just as accurate and faster.
+"""
+
+import math
+
+_SQRT_2 = math.sqrt(2.0)
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+
+
+def _norm_cdf(x: float) -> float:
+    """Standard normal CDF. erfc keeps full precision in the far left tail."""
+    return 0.5 * math.erfc(-x / _SQRT_2)
+
+
+def _norm_pdf(x: float) -> float:
+    """Standard normal PDF."""
+    return _INV_SQRT_2PI * math.exp(-0.5 * x * x)
 
 
 def compute_greeks(
@@ -10,24 +31,27 @@ def compute_greeks(
     T = max(T, MIN_T)
     sigma = max(sigma, MIN_SIGMA)
 
-    d1 = (np.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
-    d2 = d1 - sigma * np.sqrt(T)
+    sqrt_T = math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * sqrt_T)
+    d2 = d1 - sigma * sqrt_T
+
+    pdf_d1 = _norm_pdf(d1)
+    cdf_d1 = _norm_cdf(d1)
 
     if option_type == "call":
-        delta = norm.cdf(d1)
+        delta = cdf_d1
     else:
-        delta = norm.cdf(d1) - 1
+        delta = cdf_d1 - 1
 
-    gamma = norm.pdf(d1) / (S * sigma * np.sqrt(T))
+    gamma = pdf_d1 / (S * sigma * sqrt_T)
 
-    theta_call = -(S * norm.pdf(d1) * sigma) / (2 * np.sqrt(T)) - r * K * np.exp(-r * T) * norm.cdf(
-        d2
-    )
-    theta_put = theta_call + r * K * np.exp(-r * T)
+    discount = math.exp(-r * T)
+    theta_call = -(S * pdf_d1 * sigma) / (2 * sqrt_T) - r * K * discount * _norm_cdf(d2)
+    theta_put = theta_call + r * K * discount
     theta_year = theta_call if option_type == "call" else theta_put
     theta = theta_year / 365
 
-    vega = S * norm.pdf(d1) * np.sqrt(T) / 100
+    vega = S * pdf_d1 * sqrt_T / 100
 
     return {
         "delta": round(float(delta), 4),

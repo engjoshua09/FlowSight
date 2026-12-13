@@ -84,8 +84,26 @@ export default function App() {
   const [hoveredContract, setHoveredContract] = useState(null);
   const [selectedContract, setSelectedContract] = useState(null);
   const [loadKey, setLoadKey] = useState(0);
+  const [slowLoad, setSlowLoad] = useState(false);
   const inputRef = useRef(null);
   const dropdownRef = useRef(null);
+
+  // The backend is on a free host that sleeps when idle. Ping it as soon as
+  // the page opens so it's already booting while the user picks a ticker,
+  // instead of only starting to wake up when they press Search.
+  useEffect(() => {
+    fetch(`${API_URL}/health`).catch(() => {});
+  }, []);
+
+  // If a request is taking a while, say why rather than looking frozen.
+  useEffect(() => {
+    if (!loading) {
+      setSlowLoad(false);
+      return;
+    }
+    const t = setTimeout(() => setSlowLoad(true), 4000);
+    return () => clearTimeout(t);
+  }, [loading]);
 
   useEffect(() => {
     function handleClickOutside(e) {
@@ -514,7 +532,20 @@ export default function App() {
       </div>
 
       {/* ── Loading / Error ───────────────────────────────────────────── */}
-      {loading && <p style={{ color: "#888", textAlign: "center" }}>Loading options chain…</p>}
+      {loading && (
+        <p style={{ color: "#888", textAlign: "center" }}>
+          Loading options chain…
+          {slowLoad && (
+            <>
+              <br />
+              <span style={{ fontSize: "0.85em" }}>
+                The server sleeps when idle and is waking up. The first load can take up to a
+                minute; after that it's fast.
+              </span>
+            </>
+          )}
+        </p>
+      )}
       {error && (
         <p style={{ color: "#ff4444", textAlign: "center" }}>⚠ {error}, is the backend running?</p>
       )}

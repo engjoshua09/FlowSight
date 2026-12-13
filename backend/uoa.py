@@ -1,7 +1,6 @@
 import datetime
 import logging
-
-import numpy as np
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +22,26 @@ def compute_dte(expiration_date: str) -> int:
         return 999
 
 
-def compute_zscore(volume: float, population_volumes: list) -> float:
+def population_stats(population_volumes: list) -> tuple[float, float] | None:
+    """
+    Mean and population standard deviation of a chain's contract volumes.
+    Returns None when the chain is too small (< 5) to be meaningful.
+    Computed once per chain and reused for every contract, instead of
+    being recomputed over the whole chain for each contract.
+    """
+    n = len(population_volumes)
+    if n < 5:
+        return None
+    mean = math.fsum(population_volumes) / n
+    std = math.sqrt(math.fsum((v - mean) ** 2 for v in population_volumes) / n)
+    return mean, std
+
+
+def compute_zscore(
+    volume: float,
+    population_volumes: list,
+    stats: tuple[float, float] | None = None,
+) -> float:
     """
     Cross-sectional Z-score: how unusual is this contract's volume compared
     to every other contract in the same chain, today?
@@ -37,11 +55,14 @@ def compute_zscore(volume: float, population_volumes: list) -> float:
     option contract's volume, not a proxy for one.
 
     Requires at least 5 contracts in the chain to be statistically meaningful.
+    Pass precomputed `stats` (from population_stats) to avoid recomputing
+    the chain's mean/std for every contract.
     """
-    if len(population_volumes) < 5:
+    if stats is None:
+        stats = population_stats(population_volumes)
+    if stats is None:
         return 0.0
-    mean = float(np.mean(population_volumes))
-    std = float(np.std(population_volumes))
+    mean, std = stats
     if std == 0:
         return 0.0
     return float((volume - mean) / std)
@@ -53,9 +74,14 @@ def compute_volume_oi_ratio(volume: float, open_interest: float) -> float:
     return float(volume / open_interest)
 
 
-def compute_uoa_score(volume: float, open_interest: float, population_volumes: list) -> float:
+def compute_uoa_score(
+    volume: float,
+    open_interest: float,
+    population_volumes: list,
+    stats: tuple[float, float] | None = None,
+) -> float:
     ratio = compute_volume_oi_ratio(volume, open_interest)
-    zscore = compute_zscore(volume, population_volumes)
+    zscore = compute_zscore(volume, population_volumes, stats)
     zscore = max(zscore, 0.0)
     return round(ratio * zscore, 4)
 
@@ -92,6 +118,7 @@ def score_contracts(
 
     # Cross-sectional baseline: all contract volumes in today's chain
     population_volumes = [c.get("volume") or 0 for c in contracts]
+    stats = population_stats(population_volumes)
 
     for c in contracts:
         volume = c.get("volume") or 0
@@ -109,9 +136,9 @@ def score_contracts(
                 continue
 
         dte = compute_dte(expiration)
-        uoa_score = compute_uoa_score(volume, open_interest, population_volumes)
+        uoa_score = compute_uoa_score(volume, open_interest, population_volumes, stats)
         vol_oi_ratio = compute_volume_oi_ratio(volume, open_interest)
-        zscore = compute_zscore(volume, population_volumes)  # ← now correctly assigned
+        zscore = compute_zscore(volume, population_volumes, stats)
 
         bid = c.get("bid") or 0
         ask = c.get("ask") or 0

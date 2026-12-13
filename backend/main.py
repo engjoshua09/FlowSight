@@ -8,16 +8,16 @@ import datetime
 import logging
 import math
 import os
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-import yfinance as yf
 from cache import (
     SNAPSHOT_TTL_SECONDS,
-    _redis,
     cache_delete,
     cache_get,
+    cache_ping,
     cache_set,
     close_cache,
     init_cache,
@@ -52,38 +52,36 @@ def is_market_open(now: datetime.datetime | None = None) -> bool:
     return open_t <= now.time() <= close_t
 
 
+def _load_yfinance():
+    """
+    Import yfinance on first use rather than at module load.
+
+    yfinance pulls in pandas and friends, which was the single largest
+    chunk of process start-up time. Deferring it lets the server bind its
+    port and answer /health immediately on a cold start; the import is
+    then warmed in a background thread (see lifespan) so it's usually
+    already loaded by the time the first options request needs it.
+    """
+    import yfinance as yf
+
+    return yf
+
+
+def _warm_up_imports() -> None:
+    try:
+        _load_yfinance()
+        logger.info("yfinance pre-loaded")
+    except Exception as exc:  # never let warm-up take the server down
+        logger.warning("yfinance warm-up failed: %s", exc)
+
+
 def get_spot_price(ticker: str) -> float:
     try:
+        yf = _load_yfinance()
         return float(yf.Ticker(ticker).fast_info["last_price"])
     except Exception as exc:
         logger.warning("yfinance failed for %s: %s", ticker, exc)
         return 0.0
-
-
-def get_historical_volumes(ticker: str) -> list[float]:
-    """
-    Fetch 30 days of daily stock volume from yfinance.
-    Used as the baseline for UOA z-score calculation.
-    All contracts for the same ticker share this baseline —
-    fetched once per request, stored in cache.
-    Returns empty list on failure; score_contracts handles fallback.
-    """
-    try:
-        hist = yf.Ticker(ticker).history(period="30d")
-        if hist.empty:
-            logger.warning("yfinance returned empty history for %s", ticker)
-            return []
-        volumes = hist["Volume"].dropna().tolist()
-        logger.info(
-            "Fetched %d days of volume history for %s (mean: %.0f)",
-            len(volumes),
-            ticker,
-            sum(volumes) / len(volumes) if volumes else 0,
-        )
-        return volumes
-    except Exception as exc:
-        logger.warning("yfinance history failed for %s: %s", ticker, exc)
-        return []
 
 
 def dte_to_years(expiration_date: str) -> float:
@@ -184,6 +182,7 @@ def compute_expected_move(contracts: list, spot: float, dte: int) -> dict | None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_cache()
+    threading.Thread(target=_warm_up_imports, name="yf-warmup", daemon=True).start()
     yield
     await close_cache()
 
@@ -200,14 +199,7 @@ app.add_middleware(
 
 @app.get("/health")
 async def health():
-    redis_ok = False
-    if _redis:
-        try:
-            await _redis.ping()
-            redis_ok = True
-        except Exception:
-            pass
-    return {"status": "ok", "redis": redis_ok}
+    return {"status": "ok", "redis": await cache_ping()}
 
 
 @app.get("/options/{ticker}")
@@ -238,17 +230,19 @@ async def get_options(
         contracts_raw = cached["contracts"]
         spot = cached["spot_price"]
         expirations = cached.get("expirations", [])
-        historical_volumes = cached.get("historical_volumes", [])
     else:
-        try:
-            contracts_raw, expirations = await asyncio.to_thread(
-                get_options_chain, ticker, expiration
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Tradier error: {exc}")
-
-        spot = await asyncio.to_thread(get_spot_price, ticker)
-        historical_volumes = await asyncio.to_thread(get_historical_volumes, ticker)
+        # Tradier (chain) and yfinance (spot) are independent network calls,
+        # so run them concurrently instead of back to back.
+        chain_result, spot = await asyncio.gather(
+            asyncio.to_thread(get_options_chain, ticker, expiration),
+            asyncio.to_thread(get_spot_price, ticker),
+            return_exceptions=True,
+        )
+        if isinstance(chain_result, BaseException):
+            raise HTTPException(status_code=502, detail=f"Tradier error: {chain_result}")
+        contracts_raw, expirations = chain_result
+        if isinstance(spot, BaseException):  # get_spot_price swallows errors, but be safe
+            spot = 0.0
 
         # If yfinance returned 0 and market is closed, try snapshot for spot price
         if spot == 0 and not market_open:
@@ -278,7 +272,6 @@ async def get_options(
                     "contracts": contracts_raw,
                     "spot_price": spot,
                     "expirations": expirations,
-                    "historical_volumes": historical_volumes,
                 },
             )
             if market_open and len(contracts_raw) > 10:
@@ -288,7 +281,6 @@ async def get_options(
                         "contracts": contracts_raw,
                         "spot_price": spot,
                         "expirations": expirations,
-                        "historical_volumes": historical_volumes,
                     },
                     ttl=SNAPSHOT_TTL_SECONDS,
                 )

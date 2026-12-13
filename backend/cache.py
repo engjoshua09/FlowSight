@@ -11,6 +11,7 @@ is stale faster, but we don't want to hammer the free tier rate limit.
 Adjust CACHE_TTL_SECONDS for your use case.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -18,6 +19,11 @@ from functools import wraps
 from typing import Any
 
 import redis.asyncio as aioredis
+from dotenv import load_dotenv
+
+# Load .env before reading REDIS_URL below (this module is imported before
+# tradier.py, which is where load_dotenv() used to run first).
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +35,35 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 _redis: aioredis.Redis | None = None
 
 
+_connect_task: asyncio.Task | None = None
+
+
+async def _connect(client: aioredis.Redis) -> None:
+    global _redis
+    try:
+        await client.ping()
+        _redis = client
+        logger.info("Redis connected")
+    except Exception as exc:
+        logger.warning("Redis unavailable — running without cache. Reason: %s", exc)
+        _redis = None
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
 async def init_cache() -> None:
     """
     Call this in FastAPI's lifespan startup block.
-    Sets the module-level _redis client. Logs a warning (not an exception)
-    if Redis is unreachable so the app still boots in environments without it.
+
+    The connection check runs in the background so start-up never waits
+    on the Redis handshake (a TLS round trip to Upstash, or up to the 2s
+    connect timeout if Redis is down). Until it succeeds, cache calls are
+    misses / no-ops, exactly as when Redis is unavailable, so the app
+    still boots and serves requests in environments without Redis.
     """
-    global _redis
+    global _connect_task
     try:
         client = aioredis.from_url(
             REDIS_URL,
@@ -43,17 +71,18 @@ async def init_cache() -> None:
             decode_responses=True,
             socket_connect_timeout=2,  # fail fast if Redis is down
         )
-        await client.ping()
-        _redis = client
-        logger.info("Redis connected at %s", REDIS_URL)
     except Exception as exc:
         logger.warning("Redis unavailable — running without cache. Reason: %s", exc)
-        _redis = None
+        return
+    _connect_task = asyncio.create_task(_connect(client))
 
 
 async def close_cache() -> None:
     """Call this in FastAPI's lifespan shutdown block."""
-    global _redis
+    global _redis, _connect_task
+    if _connect_task and not _connect_task.done():
+        _connect_task.cancel()
+    _connect_task = None
     if _redis:
         await _redis.aclose()
         _redis = None
@@ -61,6 +90,17 @@ async def close_cache() -> None:
 
 
 # ─── Low-level get/set/delete ────────────────────────────────────────────────
+
+
+async def cache_ping() -> bool:
+    """True if Redis is connected and answering."""
+    if _redis is None:
+        return False
+    try:
+        await _redis.ping()
+        return True
+    except Exception:
+        return False
 
 
 async def cache_get(key: str) -> Any | None:
