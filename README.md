@@ -14,7 +14,7 @@
 | Backend API | https://flowsight-api-r6e9.onrender.com |
 | API Docs | https://flowsight-api-r6e9.onrender.com/docs |
 
-The backend runs on Render's free tier and can take up to a minute to wake up on a cold start. A scheduled ping keeps it warm during typical usage hours, but the first request of the day may still be slow.
+The backend runs on Render's free tier, which sleeps after 15 minutes without traffic and takes about 30 seconds to wake up. A GitHub Actions workflow ([`keep-warm.yml`](.github/workflows/keep-warm.yml)) pings `/health` every 10 minutes to keep it awake, and the frontend pings it as soon as the page opens, so a cold start is rare. If you do hit one, the page shows a "waking up" message instead of looking stuck.
 
 ---
 
