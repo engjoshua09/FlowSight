@@ -71,6 +71,26 @@ function formatNotionalShort(value) {
   return `$${value.toFixed(0)}`;
 }
 
+// Fetch JSON, turning failures into messages that make sense to a visitor.
+async function fetchJson(url) {
+  let res;
+  try {
+    res = await fetch(url);
+  } catch {
+    throw new Error("Couldn't reach the server. Please try again in a moment.");
+  }
+  if (res.status === 404) {
+    const body = await res.json().catch(() => null);
+    throw new Error(`${body?.detail || "No options found"}. Check the ticker and try again.`);
+  }
+  if (!res.ok) {
+    throw new Error(
+      `Market data isn't available right now (error ${res.status}). Please try again in a moment.`
+    );
+  }
+  return res.json();
+}
+
 export default function App() {
   const [ticker, setTicker] = useState("");
   const [data, setData] = useState(null);
@@ -142,9 +162,7 @@ export default function App() {
     setData(null);
     try {
       const url = overrideUrl || buildUrl(`${API_URL}/options/${ticker}`, selectedExpiry);
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Error ${res.status}`);
-      const json = await res.json();
+      const json = await fetchJson(url);
       setData(json);
       if (!selectedExpiry) setSelectedExpiry(json.expirations?.[0] || null);
     } catch (err) {
@@ -162,9 +180,7 @@ export default function App() {
     setData(null);
     try {
       const url = buildUrl(`${API_URL}/options/${sym}`, null);
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Error ${res.status}`);
-      const json = await res.json();
+      const json = await fetchJson(url);
       setData(json);
       setSelectedExpiry(json.expirations?.[0] || null);
     } catch (err) {
@@ -187,9 +203,7 @@ export default function App() {
     setError(null);
     try {
       const url = buildUrl(`${API_URL}/options/${ticker}`, expiry);
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Error ${res.status}`);
-      const json = await res.json();
+      const json = await fetchJson(url);
       setData(json);
     } catch (err) {
       setError(err.message);
@@ -546,9 +560,7 @@ export default function App() {
           )}
         </p>
       )}
-      {error && (
-        <p style={{ color: "#ff4444", textAlign: "center" }}>⚠ {error}, is the backend running?</p>
-      )}
+      {error && <p style={{ color: "#ff4444", textAlign: "center" }}>⚠ {error}</p>}
 
       {/* ── Feature cards — landing only ─────────────────────────────── */}
       {!data && !loading && (

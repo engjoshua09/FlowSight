@@ -37,7 +37,13 @@ def get_options_chain(ticker: str, expiration: str = None):
         timeout=REQUEST_TIMEOUT,
     )
     exp_resp.raise_for_status()
-    expirations = exp_resp.json().get("expirations", {}).get("date", [])
+    # Tradier sends null rather than an empty object when it has nothing
+    # (e.g. an unknown ticker), so .get() defaults alone aren't enough.
+    expirations = (exp_resp.json().get("expirations") or {}).get("date") or []
+
+    # ...and a bare string instead of a list when only one expiry exists
+    if isinstance(expirations, str):
+        expirations = [expirations]
 
     if not expirations:
         return [], []
@@ -58,10 +64,14 @@ def get_options_chain(ticker: str, expiration: str = None):
     )
     chain_resp.raise_for_status()
 
-    options = chain_resp.json().get("options", {}).get("option", [])
+    options = (chain_resp.json().get("options") or {}).get("option") or []
 
     # Tradier returns a dict instead of list when only one contract exists
     if isinstance(options, dict):
         options = [options]
+
+    # A contract with no strike or expiry can't be priced or displayed. Skip
+    # it so one malformed row doesn't fail the request for the whole chain.
+    options = [o for o in options if o.get("strike") and o.get("expiration_date")]
 
     return options, expirations

@@ -1,6 +1,7 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import tradier
 from fastapi.testclient import TestClient
 from main import app
 
@@ -145,3 +146,70 @@ def test_health_endpoint_returns_200():
 def test_health_endpoint_returns_ok_status():
     res = client.get("/health")
     assert res.json()["status"] == "ok"
+
+
+# ─── Real Tradier response shapes ────────────────────────────────────────────
+# These go through the real get_options_chain with only the HTTP call faked,
+# because Tradier sends null (not an empty object) when it has nothing.
+
+
+def get_with_tradier_responses(path, *payloads):
+    """Call the API with Tradier returning `payloads`, one per HTTP request."""
+    responses = [MagicMock(**{"json.return_value": p}) for p in payloads]
+    with (
+        patch("main.get_options_chain", tradier.get_options_chain),
+        patch.object(tradier._session, "get", side_effect=responses) as http_get,
+    ):
+        return client.get(path), http_get
+
+
+def test_unknown_ticker_returns_404_not_502():
+    res, _ = get_with_tradier_responses("/options/APPL", {"expirations": None})
+    assert res.status_code == 404
+    assert res.json()["detail"] == "No options found for APPL"
+
+
+def test_expiry_without_contracts_returns_404():
+    res, _ = get_with_tradier_responses(
+        "/options/AAPL", {"expirations": {"date": MOCK_EXPIRATIONS}}, {"options": None}
+    )
+    assert res.status_code == 404
+
+
+def test_single_expiry_sent_as_string():
+    res, http_get = get_with_tradier_responses(
+        "/options/AAPL",
+        {"expirations": {"date": "2099-01-16"}},
+        {"options": {"option": MOCK_CONTRACTS}},
+    )
+    assert res.status_code == 200
+    assert res.json()["expirations"] == ["2099-01-16"]
+    assert http_get.call_args.kwargs["params"]["expiration"] == "2099-01-16"
+
+
+@pytest.mark.parametrize("field", ["strike", "expiration_date"])
+def test_malformed_contract_is_skipped(field):
+    bad = {**MOCK_CONTRACTS[0], "symbol": "BAD", field: None}
+    res, _ = get_with_tradier_responses(
+        "/options/AAPL",
+        {"expirations": {"date": MOCK_EXPIRATIONS}},
+        {"options": {"option": [bad, *MOCK_CONTRACTS]}},
+    )
+    assert res.status_code == 200
+    symbols = [c["symbol"] for c in res.json()["contracts"]]
+    assert len(symbols) == len(MOCK_CONTRACTS)
+    assert "BAD" not in symbols
+
+
+def test_tradier_failure_still_returns_502():
+    with patch("main.get_options_chain", side_effect=RuntimeError("down")):
+        assert client.get("/options/AAPL").status_code == 502
+
+
+def test_contract_with_blank_volume_does_not_crash():
+    blank = {**MOCK_CONTRACTS[0], "strike": 152.5, "volume": None}
+    with patch("main.get_options_chain", return_value=([*MOCK_CONTRACTS, blank], MOCK_EXPIRATIONS)):
+        res = client.get("/options/AAPL")
+    assert res.status_code == 200
+    assert res.json()["call_volume"] == 1700  # 1200 + 500, blank counts as 0
+    assert res.json()["put_volume"] == 800

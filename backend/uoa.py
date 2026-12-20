@@ -87,8 +87,9 @@ def compute_uoa_score(
 
 
 def compute_call_put_ratio(contracts: list) -> dict:
-    call_volume = sum(c.get("volume", 0) for c in contracts if c.get("option_type") == "call")
-    put_volume = sum(c.get("volume", 0) for c in contracts if c.get("option_type") == "put")
+    # `or 0` because volume can be present but null
+    call_volume = sum(c.get("volume") or 0 for c in contracts if c.get("option_type") == "call")
+    put_volume = sum(c.get("volume") or 0 for c in contracts if c.get("option_type") == "put")
     if put_volume == 0:
         ratio = None
     else:
